@@ -1,5 +1,7 @@
+import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -8,6 +10,24 @@ import main
 
 
 class DirectoryWritableTests(unittest.TestCase):
+    def test_write_probes_leave_preexisting_files_untouched(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir)
+            suffix = f"{os.getpid()}_{threading.get_ident()}"
+            names = [
+                f".__geotagphoto_write_test_{suffix}.tmp",
+                f"GeotagPhoto_exiftool_write_test_{suffix}.jpg",
+                f"GeotagPhoto_exiftool_write_test_{suffix}.jpg_original",
+            ]
+            for name in names:
+                (destination / name).write_bytes(b"old")
+            with mock.patch.object(main.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+                ok, _, _, error = main.check_required_directory_writes(destination, include_exiftool=True)
+
+            self.assertTrue(ok, error)
+            self.assertEqual({name: b"old" for name in names},
+                             {p.name: p.read_bytes() for p in destination.iterdir()})
+
     def test_creates_missing_directory_and_removes_test_file(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             destination = Path(temp_dir) / "new" / "gpx"

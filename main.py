@@ -77,6 +77,13 @@ from app_metadata import (
     OSM_REPORT_ISSUE_URL,
     OSM_TILE_URL,
 )
+from import_files import (
+    ImportConflictError,
+    check_destinations,
+    copy_to_staging,
+    find_import_sources,
+    publish_import_file,
+)
 from map_tiles import (
     PolicyCompliantMapView,
     TileHttpClient,
@@ -344,21 +351,16 @@ def check_directory_writable(directory: Path) -> Tuple[bool, Optional[Path], Opt
     Windows Defender のコントロールされたフォルダー アクセスなどで
     書き込みがブロックされる場合、ここで検出できます。
     """
-    test_path = directory / f".__geotagphoto_write_test_{os.getpid()}_{threading.get_ident()}.tmp"
+    test_path = directory
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        with open(test_path, "wb") as file:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".geotagphoto-", suffix=".tmp") as file:
+            test_path = Path(file.name)
             file.write(b"GeotagPhoto write test\n")
             file.flush()
             os.fsync(file.fileno())
-        test_path.unlink()
         return True, test_path, None
     except Exception as error:
-        try:
-            if test_path.exists():
-                test_path.unlink()
-        except Exception:
-            pass
         return False, test_path, error
 
 
@@ -366,50 +368,43 @@ def check_exiftool_directory_writable(
     directory: Path,
 ) -> Tuple[bool, Optional[Path], Optional[Exception]]:
     """ExifToolが指定フォルダー内のファイルを実際に更新できるか確認します。"""
-    test_path = directory / (
-        f"GeotagPhoto_exiftool_write_test_{os.getpid()}_{threading.get_ident()}.jpg"
-    )
-    backup_path = Path(str(test_path) + "_original")
+    test_path = directory
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        test_asset = get_static_asset_path("logo", "app.png")
-        if not test_asset.exists():
-            raise FileNotFoundError(f"ExifTool書き込みテスト用画像が見つかりません: {test_asset}")
-        with Image.open(test_asset) as image:
-            image.convert("RGB").save(test_path, format="JPEG", quality=80)
+        # ExifToolが作る一時ファイルも、既存の写真と同じ場所に置かない。
+        with tempfile.TemporaryDirectory(dir=directory, prefix=".geotagphoto-test-") as temp_dir:
+            test_path = Path(temp_dir) / "test.jpg"
+            test_asset = get_static_asset_path("logo", "app.png")
+            if not test_asset.exists():
+                raise FileNotFoundError(f"ExifTool書き込みテスト用画像が見つかりません: {test_asset}")
+            with Image.open(test_asset) as image:
+                image.convert("RGB").save(test_path, format="JPEG", quality=80)
 
-        exiftool_path = find_exiftool()
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        result = subprocess.run(
-            [
-                exiftool_path,
-                "-overwrite_original",
-                "-XMP:Label=GeotagPhotoWriteTest",
-                str(test_path),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            creationflags=creationflags,
-            check=False,
-        )
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip()
-            raise PermissionError(
-                "ExifToolによるテストファイル更新に失敗しました"
-                + (f": {detail}" if detail else f" (終了コード {result.returncode})")
+            exiftool_path = find_exiftool()
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            result = subprocess.run(
+                [
+                    exiftool_path,
+                    "-overwrite_original",
+                    "-XMP:Label=GeotagPhotoWriteTest",
+                    str(test_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                creationflags=creationflags,
+                check=False,
             )
-
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "").strip()
+                raise PermissionError(
+                    "ExifToolによるテストファイル更新に失敗しました"
+                    + (f": {detail}" if detail else f" (終了コード {result.returncode})")
+                )
         return True, test_path, None
     except Exception as error:
         return False, test_path, error
-    finally:
-        for cleanup_path in (test_path, backup_path):
-            try:
-                cleanup_path.unlink(missing_ok=True)
-            except Exception:
-                pass
 
 
 def check_required_directory_writes(
@@ -3152,171 +3147,129 @@ class ProcessingPopup(ctk.CTkToplevel):
         return False
 
     def process_logic(self) -> None:
-        """
-        実際の取り込み処理を実行します。
-        """
+        """取り込み対象を確認し、今回のコピーだけにジオタグを付与して保存します。"""
         try:
-            source_dir = Path(self.source_entry.get())
-            dest_dir = Path(self.dest_entry.get())
-            gpx_dir = Path(self.gpx_entry.get())
+            source_dir = Path(self.source_entry.get()).resolve()
+            dest_dir = Path(self.dest_entry.get()).resolve()
+            gpx_dir = Path(self.gpx_entry.get()).absolute()
 
             self.log_message("処理を開始します")
-
-            if not source_dir.exists():
+            if not source_dir.is_dir():
                 self.log_message("読み込む画像のディレクトリが存在しません", "ERROR")
-                self.is_processing = False
-                self.after(0, lambda: self.close_button.configure(state="normal"))
                 return
-            if not dest_dir.exists():
-                self.log_message(f"取り込み先ディレクトリを作成: {dest_dir}")
-                try:
-                    dest_dir.mkdir(parents=True, exist_ok=True)
-                except Exception as e:
-                    self.log_message("取り込み先ディレクトリを作成できません", "ERROR")
-                    self.log_message(f"取り込み先: {dest_dir}", "ERROR")
-                    self.log_message(f"診断: {e}", "ERROR")
-                    self.show_error_banner(
-                        "取り込み先ディレクトリを作成できません。Windows Defender の保護機能や"
-                        "アクセス権限によりブロックされている可能性があります。"
-                    )
-                    self._last_write_issue = (dest_dir, e)
-                    self.show_write_permission_button()
-                    self.open_write_permission_dialog()
-                    self.is_processing = False
-                    self.after(0, lambda: self.close_button.configure(state="normal"))
-                    return
-            if not self.verify_destination_writable(dest_dir):
-                self.is_processing = False
-                self.after(0, lambda: self.close_button.configure(state="normal"))
-                return
-            if not gpx_dir.exists():
+            if not gpx_dir.is_dir():
                 self.log_message("位置情報ファイルの保存先が存在しません", "ERROR")
-                self.is_processing = False
-                self.after(0, lambda: self.close_button.configure(state="normal"))
                 return
 
-            # 1. 画像ファイルをコピーします（RAW、動画含む）
+            # 1. 書き込みを始める前に、取り込み先直下での同名衝突を全件確認する。
             self.log_message("画像・動画ファイルを検索中...")
-            
             # カスタム拡張子を取得
             settings = SettingsManager.load()
             custom_exts = settings.get("custom_extensions", ".jpg,.jpeg,.png,.tif,.tiff,.heic,.cr2,.cr3,.nef,.nrw,.arw,.raf,.orf,.rw2,.pef,.dng,.rwl,.mov,.mp4,.avi,.mts,.m2ts")
             file_extensions = {ext.strip().lower() for ext in custom_exts.split(",") if ext.strip()}
-            
-            files_to_copy = [
-                path
-                for path in source_dir.rglob("*")
-                if path.is_file() and path.suffix.lower() in file_extensions
-            ]
 
+            files_to_copy = find_import_sources(source_dir, dest_dir, file_extensions)
             if not files_to_copy:
                 self.log_message("コピー対象のファイルがありません", "WARNING")
-                self.is_processing = False
-                self.after(0, lambda: self.close_button.configure(state="normal"))
                 return
 
             self.log_message(f"{len(files_to_copy)} 個のファイルを発見しました")
-            self.update_progress("コピー中...", 0, 0)
+            copy_plan = [(source, dest_dir / source.name) for source in files_to_copy]
+            check_destinations(copy_plan)
 
-            copied_count = 0
-            failed_count = 0
-            for index, file_path in enumerate(files_to_copy, start=1):
-                progress = (index / len(files_to_copy)) * 0.3  # 0-30%
-                percentage = int(progress * 100)
-                self.update_progress(f"コピー中... ({index}/{len(files_to_copy)})", progress, percentage)
-                try:
-                    shutil.copy2(file_path, dest_dir / file_path.name)
-                    copied_count += 1
-                except Exception as e:
-                    failed_count += 1
-                    self.log_message(f"コピー失敗: {file_path} -> {dest_dir / file_path.name} - {e}", "WARNING")
-
-            if failed_count:
-                self.log_message(f"コピー完了: 成功={copied_count} 個, 失敗={failed_count} 個", "WARNING")
-            else:
-                self.log_message(f"コピー完了: {copied_count} 個のファイル")
-
-            # 2. GPXまたはTCXファイルを取得します。
             self.log_message("GPX/TCXファイルを検索中...")
             gpx_files = list_gpx_or_tcx_files(gpx_dir)
             if not gpx_files:
                 self.log_message("GPX/TCXファイルが見つかりませんでした", "ERROR")
-                self.is_processing = False
-                self.after(0, lambda: self.close_button.configure(state="normal"))
                 return
 
-            self.log_message(f"{len(gpx_files)}件のGPXファイルを使用してジオタギングします")
+            if not self.verify_destination_writable(dest_dir):
+                return
 
-            # 3. ExifToolでジオタギングします。
-            exiftool_path = find_exiftool()
-            self.update_progress("ExifToolでジオタギング中...", 0.35, 35)
-            self.log_message("ExifToolでジオタギングを実行中...")
+            # 2. 過去の写真をExifToolに渡さないように今回のコピーを隔離する。
+            with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".geotagphoto-") as work_dir:
+                stage_dir = Path(work_dir)
+                self.update_progress("コピー中...", 0, 0)
+                for index, (source, target) in enumerate(copy_plan, start=1):
+                    try:
+                        copy_to_staging(source, stage_dir / source.name)
+                    except OSError as error:
+                        self.log_message(f"コピー失敗: {source} → {target} - {error}", "ERROR")
+                        self.log_message(f"コピー中止: 成功={index - 1} 個, 失敗=1 個", "ERROR")
+                        raise
+                    progress = index / len(copy_plan) * 0.3
+                    self.update_progress(f"コピー中... ({index}/{len(copy_plan)})", progress, int(progress * 100))
 
-            try:
-                # 設定から上書き設定を取得（デフォルト: False）
-                overwrite_existing = settings.get("overwrite_existing_geotag", False)
-                # 設定から並列ワーカー数を取得（デフォルト: 4）
-                max_workers = int(settings.get("exiftool_max_workers", 4))
-                # カメラタイムゾーンからUTCオフセット文字列を生成
-                camera_tz_str = settings.get("camera_timezone", "Asia/Tokyo")
-                camera_tz_offset = _tz_name_to_offset(camera_tz_str)
-                tagged_count, skipped_count, unmatched_count = run_exiftool_geotag(
-                    exiftool_path,
-                    gpx_files,
-                    dest_dir,
-                    file_extensions,
-                    overwrite_existing,
-                    max_workers,
-                    camera_tz_offset,
-                )
-                result_parts = [f"{tagged_count}個に付与"]
-                if skipped_count > 0:
-                    result_parts.append(f"{skipped_count}個はスキップ（既にGPS情報あり）")
-                if unmatched_count > 0:
-                    result_parts.append(f"{unmatched_count}個は撮影時刻に一致する軌跡なし")
-                result_message = "ExifToolジオタギング完了: " + "、".join(result_parts)
-                self.log_message(
-                    result_message,
-                    "WARNING" if unmatched_count > 0 else "INFO",
-                )
-            except FileNotFoundError:
-                msg = (
-                    f"ExifTool が見つかりません。"
-                    f"exiftool.exe をアプリと同じフォルダに置くか、"
-                    f"PATH に追加してください。（検索パス: {exiftool_path}）"
-                )
-                self.log_message(msg, "ERROR")
-                self.show_error_banner(msg)
-                self.is_processing = False
-                self.after(0, lambda: self.close_button.configure(state="normal"))
-                return
-            except subprocess.CalledProcessError as error:
-                msg = f"ExifTool の実行に失敗しました (終了コード {error.returncode})"
-                self.log_message(msg, "ERROR")
-                detail = (error.stderr or error.output or "").strip()
-                if detail:
-                    self.log_message(detail, "ERROR")
-                self.show_error_banner(msg)
-                self._last_write_issue = (dest_dir, error)
-                self.show_write_permission_button()
-                self.open_write_permission_dialog()
-                self.is_processing = False
-                self.after(0, lambda: self.close_button.configure(state="normal"))
-                return
-            except Exception as error:
-                msg = f"ExifTool エラー: {error}"
-                self.log_message(msg, "ERROR")
-                self.log_message(f"[診断] トレースバック:\n{traceback.format_exc()}", "ERROR")
-                self.show_error_banner(msg)
-                self.is_processing = False
-                self.after(0, lambda: self.close_button.configure(state="normal"))
-                return
-            
-            # 3.5. ジオタグの有無でディレクトリ分けとリアルタイム地図更新
-            self.update_progress("ファイルを整理中...", 0.5, 50)
-            self.log_message("ジオタグの有無でファイルを分類中...")
-            photo_dates = self.organize_and_update_map(dest_dir, file_extensions, exiftool_path)
-            
+                # コピー中に別の処理が同名ファイルを作成した場合も中止する。
+                check_destinations(copy_plan)
+                self.log_message(f"一時コピー完了: 成功={len(copy_plan)} 個, 失敗=0 個")
+                self.log_message(f"{len(gpx_files)}件のGPX/TCXファイルを使用してジオタギングします")
+
+                # 3. ExifToolでジオタギングします。
+                exiftool_path = find_exiftool()
+                self.update_progress("ExifToolでジオタギング中...", 0.35, 35)
+                self.log_message("ExifToolでジオタギングを実行中...")
+
+                try:
+                    # 設定から上書き設定を取得（デフォルト: False）
+                    overwrite_existing = settings.get("overwrite_existing_geotag", False)
+                    # 設定から並列ワーカー数を取得（デフォルト: 4）
+                    max_workers = int(settings.get("exiftool_max_workers", 4))
+                    # カメラタイムゾーンからUTCオフセット文字列を生成
+                    camera_tz_str = settings.get("camera_timezone", "Asia/Tokyo")
+                    camera_tz_offset = _tz_name_to_offset(camera_tz_str)
+                    tagged_count, skipped_count, unmatched_count = run_exiftool_geotag(
+                        exiftool_path,
+                        gpx_files,
+                        stage_dir,
+                        file_extensions,
+                        overwrite_existing,
+                        max_workers,
+                        camera_tz_offset,
+                    )
+                    result_parts = [f"{tagged_count}個に付与"]
+                    if skipped_count > 0:
+                        result_parts.append(f"{skipped_count}個はスキップ（既にGPS情報あり）")
+                    if unmatched_count > 0:
+                        result_parts.append(f"{unmatched_count}個は撮影時刻に一致する軌跡なし")
+                    result_message = "ExifToolジオタギング完了: " + "、".join(result_parts)
+                    self.log_message(
+                        result_message,
+                        "WARNING" if unmatched_count > 0 else "INFO",
+                    )
+                except FileNotFoundError:
+                    msg = (
+                        f"ExifTool が見つかりません。"
+                        f"exiftool.exe をアプリと同じフォルダに置くか、"
+                        f"PATH に追加してください。（検索パス: {exiftool_path}）"
+                    )
+                    self.log_message(msg, "ERROR")
+                    self.show_error_banner(msg)
+                    return
+                except subprocess.CalledProcessError as error:
+                    msg = f"ExifTool の実行に失敗しました (終了コード {error.returncode})"
+                    self.log_message(msg, "ERROR")
+                    detail = (error.stderr or error.output or "").strip()
+                    if detail:
+                        self.log_message(detail, "ERROR")
+                    self.show_error_banner(msg)
+                    self._last_write_issue = (dest_dir, error)
+                    self.show_write_permission_button()
+                    self.open_write_permission_dialog()
+                    return
+                except Exception as error:
+                    msg = f"ExifTool エラー: {error}"
+                    self.log_message(msg, "ERROR")
+                    self.log_message(f"[診断] トレースバック:\n{traceback.format_exc()}", "ERROR")
+                    self.show_error_banner(msg)
+                    return
+
+                # 3.5. 今回の撮影日時とGPSを一度だけ読み取り、分類と完了ログで共有する。
+                self.update_progress("ファイルを整理中...", 0.5, 50)
+                self.log_message("ジオタグの有無でファイルを分類中...")
+                log_entries = collect_exif_log(exiftool_path, stage_dir, file_extensions)
+                photo_dates = self.organize_and_update_map(dest_dir, stage_dir, files_to_copy, log_entries)
+
             # 3.6. 撮影日時に該当するGPXファイルを特定
             self.update_progress("該当GPXファイルを検索中...", 0.6, 60)
             if photo_dates:
@@ -3366,17 +3319,7 @@ class ProcessingPopup(ctk.CTkToplevel):
             else:
                 self.log_message(f"撮影日時情報が取得できませんでした（photo_dates={photo_dates}）", "WARNING")
 
-            # 4. ログを収集します。
-            self.update_progress("ログ収集中...", 0.90, 90)
-            self.log_message("EXIFログを収集中...")
-            try:
-                log_entries = self.collect_organized_log(dest_dir, exiftool_path, file_extensions)
-                self.log_message(f"{len(log_entries)} 個のログエントリを収集しました")
-            except Exception as error:
-                self.log_message(f"ログ収集エラー: {error}", "WARNING")
-                log_entries = []
-
-            # 5. GPX軌跡を描画します（撮影日時に該当するファイルのみ）
+            # 4. GPX軌跡を描画します（撮影日時に該当するファイルのみ）
             self.update_progress("GPX軌跡を描画中...", 0.95, 95)
             if isinstance(self.master_app, MainApp) and self.master_app.matching_gpx_files:
                 self.log_message(f"{len(self.master_app.matching_gpx_files)}件のGPX軌跡を描画中...")
@@ -3391,167 +3334,86 @@ class ProcessingPopup(ctk.CTkToplevel):
 
             self.update_progress("完了", 1.0, 100)
             self.log_message("処理が正常に完了しました")
-            self.is_processing = False
-
-            # 処理ログのタイトルを「処理ログ（完了）」へ変更します。
             self.after(0, lambda: self.log_title_label.configure(text="処理ログ（完了）:"))
-
-            # 6. ログ画面を表示します。
             if log_entries:
                 self.after(0, lambda: LogPopup(self, log_entries))
-            self.after(0, lambda: self.close_button.configure(state="normal"))
-            
-        except Exception as e:
-            self.log_message(f"予期せぬエラーが発生しました: {e}", "ERROR")
+
+        except ImportConflictError as error:
+            self.log_message(str(error), "ERROR")
+            self.show_error_banner("同名ファイルがあるため取り込みを中止しました。処理ログで保存先を確認してください。")
+            self.update_progress("同名ファイルのため中止", 0, 0)
+        except Exception as error:
+            self.log_message(f"取り込みエラー: {error}", "ERROR")
+            self.show_error_banner("取り込みを中止しました。処理ログでエラーの内容を確認してください。")
+            self.update_progress("取り込み中止", 0, 0)
+        finally:
             self.is_processing = False
             self.after(0, lambda: self.close_button.configure(state="normal"))
 
-    def organize_and_update_map(self, dest_dir: Path, file_extensions: set, exiftool_path: str) -> Set[date]:
-        """
-        ジオタグの有無でファイルを分類し、リアルタイムで地図を更新します。
-        ExifToolを使用してすべてのファイル形式（RAW含む）に対応します。
-        
-        Returns:
-            Set[date]: 撮影日のセット
-        """
-        with_geotag_dir = dest_dir / "with_geotag"
-        without_geotag_dir = dest_dir / "without_geotag"
-        
+    def organize_and_update_map(
+        self,
+        dest_dir: Path,
+        stage_dir: Path,
+        sources: List[Path],
+        entries: List[GeotagLogEntry],
+    ) -> Set[date]:
+        """全件の分類先を照合してから保存し、今回取り込んだ写真を地図に追加します。"""
+        by_name = {entry.filename: entry for entry in entries}
+        plan = []
+        photo_dates = set()
+        for source in sources:
+            if source.name not in by_name:
+                raise ValueError(f"ExifToolからファイル情報を取得できませんでした: {source}")
+            entry = by_name[source.name]
+            has_gps = entry.gps_latitude is not None and entry.gps_longitude is not None
+            category = "with_geotag" if has_gps else "without_geotag"
+            day = "unknown_date"
+            if entry.datetime_original:
+                photo_date = entry.datetime_original.date()
+                photo_dates.add(photo_date)
+                day = photo_date.isoformat()
+            plan.append((source, dest_dir / category / day / source.name))
+
+        check_destinations(plan)
         with_count = 0
-        without_count = 0
-        photo_dates = set()  # 撮影日を収集
-        
-        # ExifToolでファイル情報を一括取得（-@引数ファイル経由）
-        target_files = [
-            path
-            for path in dest_dir.iterdir()
-            if path.is_file() and path.suffix.lower() in file_extensions
-        ]
-        
-        if not target_files:
-            self.log_message("分類対象のファイルがありません", "WARNING")
-            return photo_dates
+        for saved, (source, target) in enumerate(plan):
+            try:
+                publish_import_file(stage_dir / source.name, target)
+            except FileExistsError as error:
+                raise ImportConflictError(
+                    f"同名の保存先が作成されたため中止しました（保存済み {saved} 件）。\n"
+                    f"コピー元: {source} → 保存先: {target}"
+                ) from error
+            except OSError as error:
+                self.log_message(f"保存失敗（保存済み {saved} 件）: {source} → {target} - {error}", "ERROR")
+                raise
 
-        self.log_message(f"[診断] 分類対象 {len(target_files)} 個のファイルをExifToolで解析中...")
-
-        try:
-            result = _run_exiftool_argfile(
-                exiftool_path,
-                ['-json', '-DateTimeOriginal', '-GPSLatitude', '-GPSLongitude', '-FileName'],
-                target_files
-            )
-            if not result.stdout or result.stdout.strip() == "":
-                self.log_message("ExifToolからデータを取得できませんでした", "WARNING")
-                if result.stderr:
-                    self.log_message(f"[診断] ExifTool stderr: {result.stderr.strip()[:500]}", "WARNING")
-                return photo_dates
-            
-            data = json.loads(result.stdout)
-            
-            # ファイル名をキーとした辞書を作成
-            exif_info = {}
-            for item in data:
-                filename = item.get("FileName", "")
-                exif_info[filename] = {
-                    "datetime": item.get("DateTimeOriginal"),
-                    "gps_lat": item.get("GPSLatitude"),
-                    "gps_lon": item.get("GPSLongitude")
-                }
-        except subprocess.CalledProcessError as e:
-            self.log_message(f"ExifTool実行エラー (exit={e.returncode}): {e.stderr.strip() if e.stderr else ''}", "ERROR")
-            return photo_dates
-        except Exception as e:
-            self.log_message(f"ExifTool実行エラー: {e}", "ERROR")
-            self.log_message(f"[診断] トレースバック:\n{traceback.format_exc()}", "ERROR")
-            return photo_dates
-        
-        # ファイルを分類
-        for file_path in dest_dir.rglob("*"):
-            # サブディレクトリ内のファイルはスキップ
-            if file_path.parent != dest_dir:
+            self.log_message(f"{source.name} → {target.parent.relative_to(dest_dir)}/")
+            entry = by_name[source.name]
+            gps_lat, gps_lon = entry.gps_latitude, entry.gps_longitude
+            if gps_lat is None or gps_lon is None:
                 continue
-            
-            if file_path.is_file() and file_path.suffix.lower() in file_extensions:
+            with_count += 1
+            if isinstance(self.master_app, MainApp):
                 try:
-                    file_info = exif_info.get(file_path.name, {})
-                    
-                    # 撮影日時を取得
-                    date_str = file_info.get("datetime")
-                    photo_date = "unknown_date"
-                    photo_datetime_obj = None
-                    
-                    if date_str:
-                        try:
-                            photo_datetime_obj = datetime.strptime(date_str, "%Y:%m:%d %H:%M:%S")
-                            photo_date = photo_datetime_obj.strftime("%Y-%m-%d")
-                            # 撮影日を収集
-                            photo_dates.add(photo_datetime_obj.date())
-                        except ValueError:
-                            photo_date = "unknown_date"
-                    
-                    # GPS情報を確認（緯度経度が両方存在する場合のみ有効）
-                    gps_lat = file_info.get("gps_lat")
-                    gps_lon = file_info.get("gps_lon")
-                    has_geotag = gps_lat is not None and gps_lon is not None
-                    
-                    if has_geotag:
-                        # ジオタグあり
-                        target_dir = with_geotag_dir / photo_date
-                        target_dir.mkdir(parents=True, exist_ok=True)
-                        target_path = target_dir / file_path.name
-                        shutil.move(str(file_path), str(target_path))
-                        with_count += 1
-                        
-                        # GPS座標を数値に変換（ExifToolは度分秒形式で返す場合がある）
-                        try:
-                            if isinstance(gps_lat, str):
-                                lat = self.parse_gps_coordinate(gps_lat)
-                            else:
-                                lat = float(gps_lat)
-                            
-                            if isinstance(gps_lon, str):
-                                lon = self.parse_gps_coordinate(gps_lon)
-                            else:
-                                lon = float(gps_lon)
-                        except:
-                            lat = None
-                            lon = None
-                        
-                        # 位置情報を収集（バッチ更新用）
-                        if lat is not None and lon is not None:
-                            photo_location = {
-                                "file_name": file_path.name,
-                                "file_path": str(target_path),
-                                "lat": lat,
-                                "lon": lon,
-                                "date": photo_datetime_obj
-                            }
-                            
-                            # 位置情報リストに追加（マーカーは最後にバッチ更新）
-                            if isinstance(self.master_app, MainApp):
-                                self.master_app.photo_locations.append(photo_location.copy())
-                        
-                        self.log_message(f"✓ {file_path.name} → with_geotag/{photo_date}/")
-                    else:
-                        # ジオタグなし
-                        target_dir = without_geotag_dir / photo_date
-                        target_dir.mkdir(parents=True, exist_ok=True)
-                        target_path = target_dir / file_path.name
-                        shutil.move(str(file_path), str(target_path))
-                        without_count += 1
-                        self.log_message(f"○ {file_path.name} → without_geotag/{photo_date}/")
-                        
-                except Exception as e:
-                    self.log_message(f"処理失敗: {file_path.name} - {e}", "WARNING")
-        
-        self.log_message(f"分類完了: ジオタグあり={with_count}, なし={without_count}")
-        
-        # 分類完了後にマーカーをバッチ更新
+                    lat = self.parse_gps_coordinate(str(gps_lat))
+                    lon = self.parse_gps_coordinate(str(gps_lon))
+                except ValueError as error:
+                    self.log_message(f"地図に表示できないGPS座標です: {target} - {error}", "WARNING")
+                    continue
+                self.master_app.photo_locations.append({
+                    "file_name": source.name,
+                    "file_path": str(target),
+                    "lat": lat,
+                    "lon": lon,
+                    "date": entry.datetime_original,
+                })
+
+        self.log_message(f"分類完了: ジオタグあり={with_count}, なし={len(plan) - with_count}")
         if isinstance(self.master_app, MainApp):
             self.master_app.after(0, self.master_app.update_map_markers)
-        
         return photo_dates
-    
+
     def parse_gps_coordinate(self, coord_str: str) -> float:
         """
         ExifToolのGPS座標文字列（度分秒形式など）を10進数に変換します。
@@ -3575,24 +3437,6 @@ class ProcessingPopup(ctk.CTkToplevel):
         else:
             # すでに10進数形式の場合
             return float(coord_str)
-    
-    def collect_organized_log(self, dest_dir: Path, exiftool_path: str, file_extensions: set) -> List[GeotagLogEntry]:
-        """
-        整理後のディレクトリからログを収集します。
-        """
-        entries = []
-        with_geotag_dir = dest_dir / "with_geotag"
-        without_geotag_dir = dest_dir / "without_geotag"
-        
-        for directory in [with_geotag_dir, without_geotag_dir]:
-            if directory.exists():
-                try:
-                    dir_entries = collect_exif_log(exiftool_path, directory, file_extensions)
-                    entries.extend(dir_entries)
-                except:
-                    pass
-        
-        return entries
     
     def scan_geotagged_images(self, dest_dir: Path) -> None:
         """
