@@ -11,13 +11,14 @@ The project currently declares the following Python dependencies in
 - customtkinter
 - tkcalendar
 - tkintermapview
+- requests
 - Pillow
 - tzdata
 - garminconnect
 
 ## External Tools
 
-The distributed Windows package may include:
+Install the following tool separately for geotagging:
 
 - ExifTool (`exiftool.exe`)
 
@@ -28,6 +29,7 @@ Detailed license texts or references for third-party components are stored in:
 - `third_party_licenses/tkcalendar.txt`
 - `third_party_licenses/customtkinter.txt`
 - `third_party_licenses/tkintermapview.txt`
+- `third_party_licenses/requests.txt`
 - `third_party_licenses/pillow.txt`
 - `third_party_licenses/tzdata.txt`
 - `third_party_licenses/garminconnect.txt`

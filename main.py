@@ -24,6 +24,7 @@ import pathlib as _pathlib_early
 import queue
 import random
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ import threading
 import time
 import traceback
 import traceback as _traceback_early
+import webbrowser
 import xml.etree.ElementTree as ET
 
 
@@ -66,7 +68,22 @@ from PIL import Image, ImageTk
 from tkcalendar import Calendar
 import tkinter as tk
 from tkinter import filedialog, messagebox
-import tkintermapview
+
+from app_metadata import (
+    APP_NAME,
+    APP_VERSION,
+    OSM_ATTRIBUTION_TEXT,
+    OSM_COPYRIGHT_URL,
+    OSM_REPORT_ISSUE_URL,
+    OSM_TILE_URL,
+)
+from map_tiles import (
+    PolicyCompliantMapView,
+    TileHttpClient,
+    TileRequestError,
+    is_official_osm_tile_url,
+    validate_tile_server_url,
+)
 
 
 # -----------------------------
@@ -3684,7 +3701,7 @@ class MainApp(ctk.CTk):
 
     def __init__(self):
         super().__init__()
-        self.title("GeotagPhoto")
+        self.title(f"{APP_NAME} {APP_VERSION}")
         self.geometry("1500x900")
         self._app_icon_photo = None
         self.configure_app_icon()
@@ -3719,6 +3736,10 @@ class MainApp(ctk.CTk):
         
         # 地図関連
         self.map_widget = None
+        self.map_tile_client = None
+        self.map_info_label = None
+        self.map_error_label = None
+        self._map_tile_error_queue = queue.Queue()
         self.map_markers: List = []  # マーカーのリスト
         self.map_paths: List = []  # GPXパスのリスト
         self.photo_locations: List[dict] = []  # 写真の位置情報リスト
@@ -3726,6 +3747,60 @@ class MainApp(ctk.CTk):
         self.matching_gpx_files: List[Path] = []  # 撮影日時に該当するGPXファイルリスト
 
         self.setup_ui()
+        self.after(100, self._poll_map_tile_errors)
+
+    def _open_external_link(self, url: str) -> None:
+        """外部リンクを既定ブラウザーで開き、失敗を利用者へ通知する。"""
+
+        try:
+            if not webbrowser.open_new_tab(url):
+                raise RuntimeError("既定ブラウザーを起動できませんでした")
+        except Exception as error:
+            messagebox.showerror(
+                "リンクを開けません",
+                f"次のURLをブラウザーで開いてください。\n{url}\n\n{error}",
+            )
+
+    def _queue_map_tile_error(self, error: TileRequestError) -> None:
+        """同時に発生した地図エラーをまとめて表示する。"""
+
+        self._map_tile_error_queue.put(error)
+
+    def _clear_map_tile_error(self) -> None:
+        """再読み込み・復旧時は、まだ画面に反映していない通知も取り消す。"""
+
+        while True:
+            try:
+                self._map_tile_error_queue.get_nowait()
+            except queue.Empty:
+                break
+        if self.map_error_label is not None:
+            self.map_error_label.configure(text="")
+            self.map_error_label.place_forget()
+
+    def _poll_map_tile_errors(self) -> None:
+        """地図タイルエラーをUIスレッドで表示する。"""
+
+        latest_error = None
+        while True:
+            try:
+                latest_error = self._map_tile_error_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        if latest_error is not None and self.map_error_label is not None:
+            self.map_error_label.configure(
+                text=f"⚠ {latest_error.user_message()}",
+                fg="#9C1C1C",
+            )
+            self.map_error_label.place(
+                relx=0.5,
+                y=6,
+                anchor="n",
+                relwidth=0.92,
+            )
+            self.map_error_label.lift()
+        self.after(100, self._poll_map_tile_errors)
 
     def configure_app_icon(self) -> None:
         """
@@ -3909,7 +3984,7 @@ class MainApp(ctk.CTk):
     def setup_map_ui(self, parent_frame) -> None:
         """
         地図UIをセットアップします。
-        パフォーマンス最適化を含みます。
+        OpenStreetMapのタイル利用ポリシーに適合した取得処理を使用します。
         """
         scrollable_frame = ctk.CTkScrollableFrame(parent_frame, fg_color="transparent")
         scrollable_frame.pack(fill="both", expand=True)
@@ -3918,9 +3993,27 @@ class MainApp(ctk.CTk):
         ctk.CTkLabel(scrollable_frame, text="撮影位置情報", font=("Yu Gothic UI", 18, "bold")).pack(pady=(10, 5))
         
         # キャッシュディレクトリを設定から取得
-        cache_dir_str = self.settings.get("cache_dir", str(Path.home() / ".geotagphoto_cache"))
+        cache_dir_str = self.settings.get(
+            "cache_dir",
+            str(SettingsManager._get_default_dir()),
+        )
         cache_dir = Path(cache_dir_str)
-        cache_dir.mkdir(exist_ok=True)
+
+        tile_server_url = self.settings.get("tile_server_url", OSM_TILE_URL)
+        try:
+            tile_server_url = validate_tile_server_url(tile_server_url)
+        except ValueError as error:
+            self.map_widget = None
+            self.map_tile_client = None
+            ctk.CTkLabel(
+                scrollable_frame,
+                text=f"地図設定エラー: {error}",
+                font=("Yu Gothic UI", 13),
+                text_color="#D32F2F",
+                wraplength=600,
+            ).pack(padx=10, pady=20)
+            messagebox.showerror("地図設定エラー", str(error))
+            return
         
         # 地図ウィジェット（OpenStreetMap使用、キャッシュ有効化）
         map_container_bg = "#2B2B2B" if ctk.get_appearance_mode() == "Dark" else "#DBDBDB"
@@ -3934,26 +4027,76 @@ class MainApp(ctk.CTk):
         map_container.pack(fill="both", expand=True, padx=10, pady=10)
         map_container.pack_propagate(False)
 
-        self.map_widget = tkintermapview.TkinterMapView(
+        try:
+            self.map_tile_client = TileHttpClient(
+                cache_dir / "tile_http_cache.sqlite3",
+                max_concurrency=4,
+                connect_timeout=5.0,
+                read_timeout=15.0,
+            )
+        except (OSError, sqlite3.Error) as error:
+            messagebox.showerror(
+                "地図キャッシュエラー",
+                "地図キャッシュを初期化できませんでした。\n"
+                f"保存先: {cache_dir}\n\n{error}",
+            )
+            raise
+
+        self.map_widget = PolicyCompliantMapView(
             map_container,
             width=600,
             height=600,
-            database_path=str(cache_dir / "map_tiles.db")
+            tile_client=self.map_tile_client,
+            on_tile_error=self._queue_map_tile_error,
+            on_tiles_recovered=self._clear_map_tile_error,
         )
         self.map_widget.pack(fill="both", expand=True)
-        
-        # タイルサーバーを明示的に設定
-        tile_server_url = self.settings.get("tile_server_url", "https://tile.openstreetmap.org/{z}/{x}/{y}.png")
+
+        # 通信を開始する前に、タイルサーバーと最終表示位置をまとめて設定
         tile_server_max_zoom = int(self.settings.get("tile_server_max_zoom", "16"))
-        self.map_widget.set_tile_server(tile_server_url, max_zoom=tile_server_max_zoom)
-        
-        # 初期位置を設定から取得
         default_lat = float(self.settings.get("map_center_lat", "35.6812"))
         default_lon = float(self.settings.get("map_center_lon", "139.7671"))
         default_zoom = int(self.settings.get("map_zoom", "13"))
-        self.map_widget.set_position(default_lat, default_lon)
-        self.map_widget.set_zoom(default_zoom)
-        
+        self.map_widget.configure_view(
+            tile_server_url=tile_server_url,
+            max_zoom=tile_server_max_zoom,
+            latitude=default_lat,
+            longitude=default_lon,
+            zoom=default_zoom,
+        )
+
+        # OSMの帰属表示は地図上から隠れない位置に常時表示
+        if is_official_osm_tile_url(tile_server_url):
+            attribution_frame = tk.Frame(map_container, bg="#F1EFEA", bd=0)
+            attribution_label = tk.Label(
+                attribution_frame,
+                text=OSM_ATTRIBUTION_TEXT,
+                bg="#F1EFEA",
+                fg="#1A5FB4",
+                cursor="hand2",
+                font=("Yu Gothic UI", 8, "underline"),
+            )
+            attribution_label.pack(side="left", padx=(3, 5), pady=2)
+            attribution_label.bind(
+                "<Button-1>",
+                lambda _event: self._open_external_link(OSM_COPYRIGHT_URL),
+            )
+            report_label = tk.Label(
+                attribution_frame,
+                text="地図の問題を報告",
+                bg="#F1EFEA",
+                fg="#1A5FB4",
+                cursor="hand2",
+                font=("Yu Gothic UI", 8, "underline"),
+            )
+            report_label.pack(side="left", padx=(0, 3), pady=2)
+            report_label.bind(
+                "<Button-1>",
+                lambda _event: self._open_external_link(OSM_REPORT_ISSUE_URL),
+            )
+            attribution_frame.place(relx=1.0, rely=1.0, anchor="se", x=-4, y=-4)
+            attribution_frame.lift()
+
         # 情報ラベル
         self.map_info_label = ctk.CTkLabel(
             scrollable_frame,
@@ -3962,6 +4105,18 @@ class MainApp(ctk.CTk):
             text_color="gray"
         )
         self.map_info_label.pack(pady=5)
+
+        self.map_error_label = tk.Label(
+            map_container,
+            text="",
+            font=("Yu Gothic UI", 11, "bold"),
+            fg="#9C1C1C",
+            bg="#FFF4CE",
+            wraplength=600,
+            justify="left",
+            padx=8,
+            pady=5,
+        )
         
         # マップ更新ボタン
         refresh_button_frame = ctk.CTkFrame(scrollable_frame, fg_color="transparent")
@@ -4160,15 +4315,13 @@ class MainApp(ctk.CTk):
         if not self.map_widget:
             messagebox.showinfo("情報", "マップが初期化されていません。")
             return
-        
-        # マーカーを更新
+
+        self._clear_map_tile_error()
+        self.map_widget.reload_visible_tiles()
+
+        # マーカーと選択中の軌跡をそれぞれ一度だけ再描画する。
         self.update_map_markers()
-        
-        # GPX軌跡を更新（matching_gpx_filesがあればそれを使用、なければ最新5件）
-        if self.matching_gpx_files:
-            self.update_gpx_paths(self.matching_gpx_files)
-        else:
-            self.update_gpx_paths()
+        self.update_gpx_paths(self.matching_gpx_files or None)
         
         messagebox.showinfo("完了", "マップを更新しました。")
 
@@ -4218,8 +4371,7 @@ class MainApp(ctk.CTk):
                 oldest = min(dated, key=lambda loc: loc["date"])
             else:
                 oldest = self.photo_locations[0]
-            self.map_widget.set_position(oldest["lat"], oldest["lon"])
-            self.map_widget.set_zoom(12)
+            self.map_widget.set_view(oldest["lat"], oldest["lon"], 12)
         
         # 情報ラベル更新
         base_text = f"{marker_count} 枚のうち {display_count} 枚描画（上限: {max_points} 件）"
@@ -4234,9 +4386,6 @@ class MainApp(ctk.CTk):
                 text_color="#E6A817"
             )
         
-        # GPX軌跡を描画
-        self.update_gpx_paths()
-    
     def update_gpx_paths(self, gpx_files: Optional[List[Path]] = None) -> None:
         """
         地図上にGPX軌跡を描画します。
@@ -4324,8 +4473,7 @@ class MainApp(ctk.CTk):
         
         # 最初のマーカーの場合は位置を設定
         if len(self.map_markers) == 1:
-            self.map_widget.set_position(location["lat"], location["lon"])
-            self.map_widget.set_zoom(12)
+            self.map_widget.set_view(location["lat"], location["lon"], 12)
         
         # 情報ラベル更新
         marker_count = len(self.photo_locations)
@@ -4885,9 +5033,15 @@ class MainApp(ctk.CTk):
         
         ctk.CTkLabel(
             scrollable_frame,
-            text="マップタイルの取得先URLと最大ズームレベルを設定します",
+            text=(
+                "マップタイルの取得先URLと最大ズームレベルを設定します。"
+                "カスタムプロバイダを使用する場合は、その利用規約・帰属表示・"
+                "キャッシュ条件を利用者自身で確認してください。"
+            ),
             font=("Yu Gothic UI", 12),
-            text_color="gray"
+            text_color="gray",
+            wraplength=700,
+            justify="left",
         ).pack(pady=(0, 10))
         
         # タイルサーバーURL
@@ -4895,7 +5049,7 @@ class MainApp(ctk.CTk):
         tile_url_frame.pack(pady=5, padx=40, fill="x")
         ctk.CTkLabel(tile_url_frame, text="タイルサーバーURL:", font=("Yu Gothic UI", 14), width=LABEL_WIDTH, anchor="w").pack(side="left", padx=5)
         self.tile_server_url_entry = ctk.CTkEntry(tile_url_frame, font=("Yu Gothic UI", 14))
-        default_tile_url = self.settings.get("tile_server_url", "https://tile.openstreetmap.org/{z}/{x}/{y}.png")
+        default_tile_url = self.settings.get("tile_server_url", OSM_TILE_URL)
         self.tile_server_url_entry.insert(0, default_tile_url)
         self.tile_server_url_entry.pack(side="left", padx=5, fill="x", expand=True)
         
@@ -5125,7 +5279,15 @@ class MainApp(ctk.CTk):
         
         # タイルサーバーURLが空の場合はデフォルト値を使用
         if not tile_server_url:
-            tile_server_url = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+            tile_server_url = OSM_TILE_URL
+        try:
+            tile_server_url = validate_tile_server_url(tile_server_url)
+        except ValueError as error:
+            self.settings_status_label.configure(
+                text=f"❌ {error}",
+                text_color="red",
+            )
+            return
         
         # GPX軌跡の色のバリデーション
         if gpx_track_color:
@@ -5166,7 +5328,7 @@ class MainApp(ctk.CTk):
 
         # 変更前の設定を保持（マップ再生成判定用）
         old_cache_dir = self.settings.get("cache_dir", str(SettingsManager._get_default_dir()))
-        old_tile_server_url = self.settings.get("tile_server_url", "https://tile.openstreetmap.org/{z}/{x}/{y}.png")
+        old_tile_server_url = self.settings.get("tile_server_url", OSM_TILE_URL)
         old_tile_server_max_zoom = str(self.settings.get("tile_server_max_zoom", "16"))
         
         SettingsManager.save({
@@ -5201,7 +5363,7 @@ class MainApp(ctk.CTk):
             self.regenerate_map_widget()
         else:
             # GPXパス表示設定のみ変更された場合は軌跡を更新
-            self.update_gpx_paths()
+            self.update_gpx_paths(self.matching_gpx_files or None)
         
         self.settings_status_label.configure(
             text="✓ 設定を保存しました",
@@ -5236,7 +5398,10 @@ class MainApp(ctk.CTk):
             widget.destroy()
         
         self.map_widget = None
+        self.map_tile_client = None
         self.map_info_label = None
+        self.map_error_label = None
+        self._clear_map_tile_error()
         
         # 地図UIを再構築
         self.setup_map_ui(self.right_frame)
@@ -5244,6 +5409,7 @@ class MainApp(ctk.CTk):
         # 既存のマーカーを再配置
         if self.photo_locations:
             self.update_map_markers()
+        self.update_gpx_paths(self.matching_gpx_files or None)
     
     def setup_info_tab(self, parent_frame) -> None:
         """
@@ -5256,14 +5422,14 @@ class MainApp(ctk.CTk):
         # ソフトウェアアイコン/タイトル
         ctk.CTkLabel(
             scrollable_frame,
-            text="📷 GeotagPhoto",
+            text=f"📷 {APP_NAME}",
             font=("Yu Gothic UI", 28, "bold")
         ).pack(pady=(20, 10))
         
         # バージョン情報
         ctk.CTkLabel(
             scrollable_frame,
-            text="Version 1.0.0",
+            text=f"Version {APP_VERSION}",
             font=("Yu Gothic UI", 16),
             text_color="gray"
         ).pack(pady=(0, 30))
@@ -5341,8 +5507,9 @@ class MainApp(ctk.CTk):
             "• 利用にあたっては、関連する利用条件等を各自で確認し、自己責任でご使用ください\n"
             "• 認証情報を保存する場合は、共用 PC での利用を避け、漏えいが疑われる場合は速やかにパスワード変更等を行ってください\n\n"
             "【地図タイル利用について】\n"
-            "• OpenStreetMap の標準タイルサーバーは無保証で提供されており、過剰利用時には予告なく制限または遮断される可能性があります\n"
-            "• 大量アクセス、prefetch、offline 用の一括取得は行わないでください\n"
+            "• OpenStreetMap の標準タイルは、アプリ固有の識別情報を送信し、表示範囲だけを取得します\n"
+            "• 取得済みタイルはHTTPキャッシュ条件に従って保存し、同じタイルの不要な再取得を抑制します\n"
+            "• 大量アクセス、prefetch、offline 用の一括取得は行いません\n"
             "• 商用利用や継続的な大量利用が想定される場合は、代替のタイルプロバイダまたは自前ホスティングを検討してください\n\n"
             "【ジオタグ付与後の確認について】\n"
             "• 処理が完了しても、必ず Lightroom、Capture One、Adobe Bridge 等の編集ソフトで実際にファイルが正しく開けることを確認してください\n"

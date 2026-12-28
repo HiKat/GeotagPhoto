@@ -6,6 +6,9 @@ customtkinter==5.2.2
 tkcalendar==1.6.1
 tkintermapview==1.29
 
+# 地図タイルのHTTP取得
+requests==2.34.1
+
 # 画像処理
 Pillow==12.2.0
 

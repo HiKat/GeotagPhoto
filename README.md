@@ -32,9 +32,14 @@ Automatically geotag your photos using Garmin Connect GPS logs.
 #### ダウンロード
 
 最新版は GitHub Releases からダウンロードできます。
-- **[GeotagPhoto v1.2.3（最新）](https://github.com/HiKat/GeotagPhoto/releases/tag/v1.2.3)**
+- **[GeotagPhoto v1.2.4（最新）](https://github.com/HiKat/GeotagPhoto/releases/tag/v1.2.4)**
 
-ZIP ファイル（`GeotagPhoto-v1.2.3-win64.zip`）をダウンロードしてください。
+ZIP ファイル（`GeotagPhoto-v1.2.4-win64.zip`）をダウンロードしてください。
+
+v1.2.3 以前で地図に「403 Access blocked」と表示された場合は、アプリを終了してから
+新しい ZIP を別のフォルダに展開し、その中の `GeotagPhoto.exe` を起動してください。
+標準の OpenStreetMap を使用している場合、タイルサーバーの設定変更は不要です。
+旧キャッシュ `map_tiles.db` はそのまま残り、新しいキャッシュは初回表示時に作成されます。
 
 #### 前提条件
 
@@ -179,8 +184,9 @@ Add-MpPreference -ControlledFolderAccessAllowedApplications `
    - 非公式APIのため、予告なく仕様変更される可能性があります
 
 2. **OpenStreetMap タイルサーバー**
-   - 非営利目的の個人利用の範囲内で使用してください
-   - 商用利用時は有償タイルサーバーの利用を検討してください
+   - アプリ固有の識別情報を送信し、現在の表示範囲だけを取得します
+   - 取得済みタイルはHTTPキャッシュ条件に従って保存します
+   - 大量利用や継続的な商用利用では、契約済みプロバイダまたは自前ホスティングを検討してください
    - 利用規約: https://operations.osmfoundation.org/policies/tiles/
 
 ---
@@ -274,12 +280,22 @@ Garmin Connect 側の仕様変更、認証方式の変更、レート制限、�
 本ソフトウェアは OpenStreetMap の標準タイルサーバーを利用する場合があります。  
 利用にあたっては OpenStreetMap Foundation の Tile Usage Policy に従ってください。
 
-特に以下に注意してください。
+標準タイル利用時、GeotagPhoto は以下の処理を行います。
 
-- attribution を適切に表示すること
-- キャッシュポリシーに従うこと
-- 大量取得・bulk download・offline 用の無差別取得を行わないこと
-- 大量利用や商用利用では代替タイルサーバーを検討すること
+- `GeotagPhoto/<version>` 形式の固有User-Agentを送信します
+- 地図右下へ `© OpenStreetMap contributors` とライセンスへのリンクを表示します
+- 画面外の自動プリフェッチを行わず、現在表示しているタイルだけを取得します
+- `Cache-Control`、`Expires`、`ETag`、`Last-Modified`を使ってローカルキャッシュと再検証を行います
+- サーバーから期限情報が返らない場合は7日間キャッシュします
+- メモリ上の画像にも同じ期限を適用し、保存禁止の画像や通信失敗時の空白は再利用しません
+
+取得に失敗すると地図上部に理由が表示されます。通信環境が復旧したら、地図の下の
+「マップのリロード」を押してください。HTTP 403 の場合はタイルサーバーの設定と
+利用条件を確認し、HTTP 429 の場合はしばらく時間を置いてください。
+
+カスタムタイルサーバーを設定した場合、そのプロバイダの利用規約、帰属表示、
+キャッシュ条件を利用者自身で確認してください。大量利用や継続的な商用利用では、
+契約済みプロバイダまたは自前ホスティングを検討してください。
 
 利用規約: https://operations.osmfoundation.org/policies/tiles/
 
@@ -309,11 +325,12 @@ GitHub Releases で配布する各 exe について、対応する完全なソ�
 
 ### exe 配布物
 
-Windows 向け配布物には、必要に応じて以下が含まれます。
+Windows 向け配布物には以下が含まれます。ExifTool は別途インストールしてください。
 
 - `GeotagPhoto.exe`
-- `exiftool.exe`
 - `COPYING`
+- `NOTICE.md`
+- `THIRD_PARTY_NOTICES.md`
 - `README.txt`
 - `third_party_licenses/`
 
