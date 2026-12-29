@@ -1,13 +1,29 @@
-"""写真の取り込み時に同名ファイルの上書きを防ぐ。"""
+"""写真の取り込み先の照合と、上書きしない保存処理。"""
 
 import os
 import shutil
+import stat
+import time
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
+
+
+_SHARING_VIOLATION = 32
+_RETRY_DELAYS = (0.5, 1, 2, 4)
 
 
 class ImportConflictError(FileExistsError):
     """コピー元と、衝突した保存先をまとめて報告する。"""
+
+
+class ImportFileLockedError(Exception):
+    """再試行後も保存できず、未保存の一時コピーを保持する必要がある。"""
+
+    def __init__(self, staged: Path, target: Path, error: OSError):
+        super().__init__(f"{len(_RETRY_DELAYS)}回の再試行後もファイルが使用中です。{error}")
+        self.staged = staged
+        self.target = target
 
 
 def find_import_sources(source: Path, destination: Path, extensions: set[str]) -> list[Path]:
@@ -66,14 +82,49 @@ def copy_to_staging(source: Path, staged: Path) -> None:
     shutil.copystat(source, staged)
 
 
-def publish_import_file(staged: Path, target: Path) -> None:
-    """確認後に同名ファイルが作成された場合も、置き換えずに失敗する。"""
+def remove_import_stage(stage_dir: Path) -> None:
+    """廃棄する一時コピーに引き継いだ Windows の読み取り専用属性だけを解除する。"""
+    if os.name == "nt":
+        for path in stage_dir.iterdir():
+            info = path.lstat()
+            if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+                path.chmod(stat.S_IWRITE)
+    shutil.rmtree(stage_dir)
+
+
+def publish_import_file(
+    staged: Path,
+    target: Path,
+    *,
+    on_retry: Callable[[str], None] | None = None,
+) -> int:
+    """Windows の共有違反だけを再試行し、保存に成功するまでの再試行回数を返す。"""
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "nt":
-        # Windows の rename は保存先が存在すると FileExistsError になる。
-        staged.rename(target)
-    else:
-        # POSIX の rename は既存ファイルを置換するので、新規リンクだけを許可する。
-        os.link(staged, target)
+    retries = 0
+    while True:
+        try:
+            # 待機中に同名ファイルが作られても、保存先を置き換えない。
+            if os.name == "nt":
+                staged.rename(target)
+            else:
+                os.link(staged, target)
+            break
+        except OSError as error:
+            if getattr(error, "winerror", None) != _SHARING_VIOLATION:
+                raise
+            if retries == len(_RETRY_DELAYS):
+                raise ImportFileLockedError(staged, target, error) from error
+            delay = _RETRY_DELAYS[retries]
+            retries += 1
+            if on_retry is not None:
+                on_retry(
+                    f"{staged.name} は使用中です（WinError 32）。"
+                    f"{delay}秒後に再試行します（{retries}/{len(_RETRY_DELAYS)}）。"
+                )
+            time.sleep(delay)
+
+    if os.name != "nt":
         staged.unlink()
+    return retries

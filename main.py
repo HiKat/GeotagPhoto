@@ -79,10 +79,12 @@ from app_metadata import (
 )
 from import_files import (
     ImportConflictError,
+    ImportFileLockedError,
     check_destinations,
     copy_to_staging,
     find_import_sources,
     publish_import_file,
+    remove_import_stage,
 )
 from map_tiles import (
     PolicyCompliantMapView,
@@ -2954,7 +2956,8 @@ class ProcessingPopup(ctk.CTkToplevel):
         self.grab_set()
 
         # タイトル
-        ctk.CTkLabel(self, text="取り込み処理中...", font=("Yu Gothic UI", 16, "bold")).pack(pady=10)
+        self.status_label = ctk.CTkLabel(self, text="取り込み処理中...", font=("Yu Gothic UI", 16, "bold"))
+        self.status_label.pack(pady=10)
 
         # 進捗ラベル（パーセンテージ表示）
         self.progress_label = ctk.CTkLabel(self, text="初期化中... (0%)", font=("Yu Gothic UI", 14))
@@ -3148,6 +3151,13 @@ class ProcessingPopup(ctk.CTkToplevel):
 
     def process_logic(self) -> None:
         """取り込み対象を確認し、今回のコピーだけにジオタグを付与して保存します。"""
+        total = 0
+        self.saved_count = 0
+
+        def stop_progress(reason: str) -> None:
+            fraction = self.saved_count / total if total else 0
+            self.update_progress(f"{reason}　保存進捗", fraction, round(fraction * 100, 1))
+
         try:
             source_dir = Path(self.source_entry.get()).resolve()
             dest_dir = Path(self.dest_entry.get()).resolve()
@@ -3173,7 +3183,8 @@ class ProcessingPopup(ctk.CTkToplevel):
                 self.log_message("コピー対象のファイルがありません", "WARNING")
                 return
 
-            self.log_message(f"{len(files_to_copy)} 個のファイルを発見しました")
+            total = len(files_to_copy)
+            self.log_message(f"{total} 個のファイルを発見しました")
             copy_plan = [(source, dest_dir / source.name) for source in files_to_copy]
             check_destinations(copy_plan)
 
@@ -3187,8 +3198,10 @@ class ProcessingPopup(ctk.CTkToplevel):
                 return
 
             # 2. 過去の写真をExifToolに渡さないように今回のコピーを隔離する。
-            with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".geotagphoto-") as work_dir:
-                stage_dir = Path(work_dir)
+            stage_dir = Path(tempfile.mkdtemp(dir=dest_dir, prefix=".geotagphoto-"))
+            keep_stage = False
+            cleanup_warning = None
+            try:
                 self.update_progress("コピー中...", 0, 0)
                 for index, (source, target) in enumerate(copy_plan, start=1):
                     try:
@@ -3269,6 +3282,31 @@ class ProcessingPopup(ctk.CTkToplevel):
                 self.log_message("ジオタグの有無でファイルを分類中...")
                 log_entries = collect_exif_log(exiftool_path, stage_dir, file_extensions)
                 photo_dates = self.organize_and_update_map(dest_dir, stage_dir, files_to_copy, log_entries)
+            except ImportFileLockedError as error:
+                # 通知処理より先に保持を確定する。保存済みのファイルは既に移動済み。
+                keep_stage = True
+                source = files_to_copy[self.saved_count]
+                summary = (
+                    f"{source.name} が使用中のため、取り込みを中断しました。\n"
+                    f"対象 {total:,}件　保存済み {self.saved_count:,}件　未保存 {total - self.saved_count:,}件\n"
+                    f"未保存ファイルの保管場所　{stage_dir}\n"
+                    "ファイルの使用を終了し、上記フォルダーを①読み込み元に指定して再度取り込んでください。"
+                )
+                self.log_message(
+                    f"{summary}\n{error}\nコピー元: {source}\n一時ファイル: {error.staged}\n保存先: {error.target}",
+                    "ERROR",
+                )
+                self.show_error_banner(summary)
+                stop_progress("取り込み中断")
+                return
+            finally:
+                if not keep_stage:
+                    try:
+                        remove_import_stage(stage_dir)
+                    except OSError as error:
+                        # 先に発生したコピー・保存エラーを後片付けの例外で置き換えない。
+                        cleanup_warning = f"一時フォルダーを削除できませんでした: {stage_dir} - {error}"
+                        self.log_message(cleanup_warning, "WARNING")
 
             # 3.6. 撮影日時に該当するGPXファイルを特定
             self.update_progress("該当GPXファイルを検索中...", 0.6, 60)
@@ -3332,8 +3370,12 @@ class ProcessingPopup(ctk.CTkToplevel):
             else:
                 self.log_message("撮影日時に該当するGPXファイルがありません（GPX軌跡は描画されません）", "INFO")
 
-            self.update_progress("完了", 1.0, 100)
-            self.log_message("処理が正常に完了しました")
+            if cleanup_warning:
+                self.update_progress("保存完了（一時フォルダーの削除に失敗）", 1.0, 100)
+                self.show_error_banner(cleanup_warning)
+            else:
+                self.update_progress("完了", 1.0, 100)
+                self.log_message("処理が正常に完了しました")
             self.after(0, lambda: self.log_title_label.configure(text="処理ログ（完了）:"))
             if log_entries:
                 self.after(0, lambda: LogPopup(self, log_entries))
@@ -3341,13 +3383,14 @@ class ProcessingPopup(ctk.CTkToplevel):
         except ImportConflictError as error:
             self.log_message(str(error), "ERROR")
             self.show_error_banner("同名ファイルがあるため取り込みを中止しました。処理ログで保存先を確認してください。")
-            self.update_progress("同名ファイルのため中止", 0, 0)
+            stop_progress("同名ファイルのため中止")
         except Exception as error:
             self.log_message(f"取り込みエラー: {error}", "ERROR")
             self.show_error_banner("取り込みを中止しました。処理ログでエラーの内容を確認してください。")
-            self.update_progress("取り込み中止", 0, 0)
+            stop_progress("取り込み中止")
         finally:
             self.is_processing = False
+            self.after(0, lambda: self.status_label.configure(text="取り込み処理終了"))
             self.after(0, lambda: self.close_button.configure(state="normal"))
 
     def organize_and_update_map(
@@ -3376,18 +3419,26 @@ class ProcessingPopup(ctk.CTkToplevel):
 
         check_destinations(plan)
         with_count = 0
-        for saved, (source, target) in enumerate(plan):
+        for source, target in plan:
             try:
-                publish_import_file(stage_dir / source.name, target)
+                retries = publish_import_file(
+                    stage_dir / source.name, target,
+                    on_retry=lambda message: self.log_message(message, "WARNING"),
+                )
             except FileExistsError as error:
                 raise ImportConflictError(
-                    f"同名の保存先が作成されたため中止しました（保存済み {saved} 件）。\n"
+                    f"同名の保存先が作成されたため中止しました（保存済み {self.saved_count} 件）。\n"
                     f"コピー元: {source} → 保存先: {target}"
                 ) from error
             except OSError as error:
-                self.log_message(f"保存失敗（保存済み {saved} 件）: {source} → {target} - {error}", "ERROR")
+                self.log_message(f"保存失敗（保存済み {self.saved_count} 件）: {source} → {target} - {error}", "ERROR")
                 raise
 
+            self.saved_count += 1
+            progress = 0.5 + 0.1 * self.saved_count / len(plan)
+            self.update_progress(f"保存中... ({self.saved_count:,}/{len(plan):,}件)", progress, int(progress * 100))
+            if retries:
+                self.log_message(f"{source.name} を再試行で保存しました（再試行 {retries}回）。")
             self.log_message(f"{source.name} → {target.parent.relative_to(dest_dir)}/")
             entry = by_name[source.name]
             gps_lat, gps_lon = entry.gps_latitude, entry.gps_longitude
@@ -3484,7 +3535,7 @@ class ProcessingPopup(ctk.CTkToplevel):
             self.master.photo_locations = photo_locations
             self.master.after(0, self.master.update_map_markers)
 
-    def update_progress(self, message: str, value: float, percentage: int) -> None:
+    def update_progress(self, message: str, value: float, percentage: float) -> None:
         """
         進捗表示を更新するためのヘルパー関数です。
         """

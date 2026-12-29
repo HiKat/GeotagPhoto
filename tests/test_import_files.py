@@ -2,13 +2,35 @@
 
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import main
+
+
+def windows_error(code):
+    error = PermissionError(f"[WinError {code}]")
+    error.winerror = code
+    return error
+
+
+def interrupt_moves(failures, code=32, filename=None):
+    """実際の保存操作だけを指定回数失敗させ、その後は通常どおりに保存する。"""
+    owner, method = (Path, "rename") if os.name == "nt" else (os, "link")
+    move = getattr(owner, method)
+
+    def interrupted(staged, target):
+        nonlocal failures
+        if failures and (filename is None or staged.name == filename):
+            failures -= 1
+            raise windows_error(code)
+        return move(staged, target)
+
+    return patch.object(owner, method, interrupted)
 
 
 class ImportTests(unittest.TestCase):
@@ -28,6 +50,7 @@ class ImportTests(unittest.TestCase):
         self.popup.master_app = None
         self.popup.is_processing = True
         self.popup.close_button = Mock()
+        self.popup.status_label = Mock()
         self.popup.log_title_label = Mock()
         self.popup.after.side_effect = lambda delay, action: action()
         self.popup.verify_destination_writable.return_value = True
@@ -235,9 +258,9 @@ class ImportTests(unittest.TestCase):
         destination = self.dest / "with_geotag" / "2026-12-25" / src.name
         publish = main.publish_import_file
 
-        def race(staged, target):
+        def race(staged, target, **kwargs):
             self.put(target, b"created meanwhile")
-            publish(staged, target)
+            return publish(staged, target, **kwargs)
 
         self.mock_method(main, "publish_import_file", side_effect=race)
         main.ProcessingPopup.process_logic(self.popup)
@@ -247,6 +270,177 @@ class ImportTests(unittest.TestCase):
         self.assertIn(str(destination), self.log())
         self.popup.show_error_banner.assert_called_once()
         self.assertNotIn("正常に完了", self.log())
+
+    def test_temporary_lock_recovers_and_continues(self):
+        src = self.put(self.source / "locked.raf", b"raw")
+        other = self.put(self.source / "other.jpg", b"jpeg")
+        with interrupt_moves(1), patch("time.sleep") as wait:
+            main.ProcessingPopup.process_logic(self.popup)
+
+        wait.assert_called_once_with(0.5)
+        self.assertIn("再試行", self.log())
+        self.assertIn("再試行で保存", self.log())
+        self.assertIn("正常に完了", self.log())
+        self.popup.show_error_banner.assert_not_called()
+        self.log_popup.assert_called_once()
+        self.assertEqual(2, len(self.written))
+        for source in (src, other):
+            target = self.dest / "with_geotag" / "2026-12-25" / source.name
+            self.assertEqual(source.read_bytes(), target.read_bytes())
+        self.assertEqual([], list(self.dest.glob(".geotagphoto-*")))
+
+    def test_last_retry_can_succeed(self):
+        self.put(self.source / "last.jpg", b"last")
+        with interrupt_moves(4), patch("time.sleep") as wait:
+            main.ProcessingPopup.process_logic(self.popup)
+
+        self.assertEqual([call(0.5), call(1), call(2), call(4)], wait.call_args_list)
+        self.assertIn("4/4", self.log())
+        self.assertIn("正常に完了", self.log())
+        self.assertEqual([], list(self.dest.glob(".geotagphoto-*")))
+
+    def test_persistent_lock_keeps_only_unsaved_files_for_manual_import(self):
+        first = self.put(self.source / "pair.jpg", b"jpeg")
+        locked = self.put(self.source / "pair.raf", b"raw")
+        last = self.put(self.source / "video.mp4", b"video")
+        sources = [first, locked, last]
+        previous = self.put(self.dest / "unrelated.jpg", b"old")
+        originals = self.snapshot()
+        self.has_gps = False
+        with (
+            patch.object(main, "find_import_sources", return_value=sources),
+            interrupt_moves(5, filename=locked.name),
+            patch("time.sleep") as wait,
+        ):
+            main.ProcessingPopup.process_logic(self.popup)
+
+        self.assertEqual([call(0.5), call(1), call(2), call(4)], wait.call_args_list)
+        stage, = self.dest.glob(".geotagphoto-*")
+        output = self.dest / "without_geotag" / "2026-12-25"
+        self.assertEqual([first.name], [p.name for p in output.iterdir()])
+        self.assertEqual({locked.name, last.name}, {p.name for p in stage.iterdir()})
+        self.assertEqual(b"jpeg", (output / first.name).read_bytes())
+        for path in (locked, last):
+            self.assertEqual(originals[path], (stage / path.name).read_bytes())
+        for text in ("WinError 32", str(locked), str(stage / locked.name), str(output / locked.name)):
+            self.assertIn(text, self.log())
+        self.popup.show_error_banner.assert_called_once()
+        message = self.popup.show_error_banner.call_args.args[0]
+        for text in ("対象 3件", "保存済み 1件", "未保存 2件", locked.name, str(stage), "読み込み元"):
+            self.assertIn(text, message)
+        label, value, percent = self.popup.update_progress.call_args.args
+        self.assertIn("中断", label)
+        self.assertAlmostEqual(1 / 3, value)
+        self.assertEqual(33.3, percent)
+        self.assertNotIn("正常に完了", self.log())
+        self.log_popup.assert_not_called()
+        self.popup.close_button.configure.assert_called_with(state="normal")
+
+        # 一時フォルダーを新しい入力にしても、既に保存した写真や元の一時コピーは変更しない。
+        before = self.snapshot()
+        self.popup.source_entry.get.return_value = str(stage)
+        self.written.clear()
+        self.popup.show_error_banner.reset_mock()
+        main.ProcessingPopup.process_logic(self.popup)
+        self.popup.show_error_banner.assert_not_called()
+        self.log_popup.assert_called_once()
+        self.assertEqual({locked.name, last.name}, {p.name for p in self.written})
+        self.assertEqual([stage], list(self.dest.glob(".geotagphoto-*")))
+        self.assertEqual({p.name for p in sources}, {p.name for p in output.iterdir()})
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        for path in sources + [previous]:
+            self.assertEqual(originals[path], path.read_bytes())
+
+    def test_collision_during_retry_is_not_overwritten(self):
+        src = self.put(self.source / "photo.jpg", b"original")
+        target = self.dest / "with_geotag" / "2026-12-25" / src.name
+        with (
+            interrupt_moves(1),
+            patch("time.sleep", side_effect=lambda _: self.put(target, b"other")) as wait,
+        ):
+            main.ProcessingPopup.process_logic(self.popup)
+        wait.assert_called_once_with(0.5)
+        self.assertEqual(b"other", target.read_bytes())
+        self.assertEqual(b"original", src.read_bytes())
+        self.assertIn("同名", self.popup.show_error_banner.call_args.args[0])
+        self.assertEqual([], list(self.dest.glob(".geotagphoto-*")))
+        self.log_popup.assert_not_called()
+
+    def test_access_denied_is_not_retried_or_retained(self):
+        self.put(self.source / "blocked.jpg", b"blocked")
+        with interrupt_moves(1, code=5), patch("time.sleep") as wait:
+            main.ProcessingPopup.process_logic(self.popup)
+        wait.assert_not_called()
+        self.assertIn("WinError 5", self.log())
+        self.assertEqual([], list(self.dest.glob(".geotagphoto-*")))
+        self.log_popup.assert_not_called()
+
+    def test_cleanup_failure_does_not_mask_original_error(self):
+        self.put(self.source / "blocked.jpg", b"blocked")
+        with interrupt_moves(1, code=5), patch("shutil.rmtree", side_effect=OSError("cleanup failed")):
+            main.ProcessingPopup.process_logic(self.popup)
+        self.assertIn("cleanup failed", self.log())
+        self.assertIn("取り込みエラー: [WinError 5]", self.log())
+        self.log_popup.assert_not_called()
+
+    def test_cleanup_failure_after_save_reports_the_remaining_folder(self):
+        photo = self.put(self.source / "saved.jpg", b"saved")
+        with patch("shutil.rmtree", side_effect=OSError("cleanup failed")):
+            main.ProcessingPopup.process_logic(self.popup)
+        stage, = self.dest.glob(".geotagphoto-*")
+        self.assertIn(str(stage), self.popup.show_error_banner.call_args.args[0])
+        self.assertIn("cleanup failed", self.log())
+        self.assertNotIn("正常に完了", self.log())
+        self.assertEqual(100, self.popup.update_progress.call_args.args[2])
+        self.assertEqual(b"saved", (self.dest / "with_geotag" / "2026-12-25" / photo.name).read_bytes())
+
+    @unittest.skipUnless(os.name == "nt", "Windows の読み取り専用属性を確認する")
+    def test_readonly_copy_is_removed_on_metadata_error_without_touching_source(self):
+        src = self.put(self.source / "readonly.jpg", b"readonly")
+        src.chmod(stat.S_IREAD)
+        self.mock_method(main, "collect_exif_log", return_value=[])
+        main.ProcessingPopup.process_logic(self.popup)
+        self.assertEqual([], list(self.dest.iterdir()))
+        self.assertEqual(b"readonly", src.read_bytes())
+        self.assertTrue(src.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+        self.assertIn("ExifToolからファイル情報を取得できませんでした", self.log())
+
+    @unittest.skipUnless(os.name == "nt", "Windows のファイル共有違反を確認する")
+    def test_real_lock_on_first_move_keeps_dng_and_never_starts_cleanup(self):
+        self.settings["custom_extensions"] = ".dng"
+        src = self.put(self.source / "locked.DNG", b"dng")
+        publish = main.publish_import_file
+
+        def hold_open(staged, target, **kwargs):
+            with staged.open("rb"):
+                return publish(staged, target, **kwargs)
+
+        with (
+            patch.object(main, "publish_import_file", side_effect=hold_open),
+            patch("time.sleep") as wait,
+            patch("shutil.rmtree") as cleanup,
+        ):
+            main.ProcessingPopup.process_logic(self.popup)
+        cleanup.assert_not_called()
+        self.assertEqual([call(0.5), call(1), call(2), call(4)], wait.call_args_list)
+        stage, = self.dest.glob(".geotagphoto-*")
+        self.assertEqual(src.read_bytes(), (stage / src.name).read_bytes())
+        self.assertIn("WinError 32", self.log())
+        self.assertIn("保存済み 0件　未保存 1件", self.popup.show_error_banner.call_args.args[0])
+        self.log_popup.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows のファイル共有違反を確認する")
+    def test_windows_real_lock_on_staged_file(self):
+        src = self.put(self.source / "photo.raf", b"test RAW")
+        staged = self.dest / "photo.raf"
+        main.copy_to_staging(src, staged)
+        target = self.dest / "day" / src.name
+        with staged.open("rb") as handle, patch("time.sleep", side_effect=lambda _: handle.close()) as wait:
+            main.publish_import_file(staged, target)
+        wait.assert_called_once_with(0.5)
+        self.assertFalse(staged.exists())
+        self.assertEqual(src.read_bytes(), target.read_bytes())
 
     def test_copy_failure_stops_before_geotagging(self):
         src = self.put(self.source / "photo.jpg", b"new")
